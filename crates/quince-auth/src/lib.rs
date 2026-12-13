@@ -154,7 +154,7 @@ pub enum Error {
     /// requests (5xx, 429). Like being offline: try again later, never "signed out".
     #[error("Apple’s servers are busy right now. Try again in a few minutes.")]
     Unavailable(u16),
-    #[error("Too many attempts. Try again in {seconds} seconds.")]
+    #[error("Please wait {seconds} seconds before trying again.")]
     CoolingDown { seconds: u64 },
     #[error("this needs a fresh sign-in — Apple won't accept a resumed session for it")]
     ReauthRequired,
@@ -165,13 +165,16 @@ pub enum Error {
     /// [`Error::Moved`] met after a code: signed in again there, and Apple sent a new code.
     #[error("Apple keeps this Apple Account on your region's iCloud servers, and has sent a new code for them. Enter the new code.")]
     CodeAgain,
-    // Apple's 429 and its 503 on sign-in both mean "not now", whether from too many tries or
-    // its own load: say what to do, not which of the two it was.
     #[error(
-        "Apple asked to wait before signing in again. Try again in a few minutes: trying \
-             again right away can make Apple lock the account for a while."
+        "Apple received too many requests. Wait before trying again to avoid a temporary account lock.\n\n\
+         HTTP {status} · {stage} · Skykeep {}", env!("CARGO_PKG_VERSION")
     )]
-    RateLimited,
+    RateLimited { stage: &'static str, status: u16 },
+    #[error(
+        "Apple’s sign-in service is unavailable. Try again later. If this continues, check for a Skykeep update.\n\n\
+         HTTP 503 · {stage} · Skykeep {}", env!("CARGO_PKG_VERSION")
+    )]
+    SignInUnavailable { stage: &'static str },
     /// Said as what to do: the keyring's own words (a D-Bus error name, a Win32 code) are for
     /// the log, and stay in the value.
     #[error("{}", keyring_words())]
@@ -209,7 +212,8 @@ impl Error {
             // this computer failing (its keyring, its disk): tried again later.
             Error::Network(_)
             | Error::Unavailable(_)
-            | Error::RateLimited
+            | Error::RateLimited { .. }
+            | Error::SignInUnavailable { .. }
             | Error::CoolingDown { .. }
             | Error::Protocol(_)
             | Error::NoTrustToken
@@ -255,9 +259,18 @@ fn transient(status: reqwest::StatusCode) -> Option<Error> {
 
 /// Apple returns `{"serviceErrors":[{"code":"-21669","message":"..."}]}` on failures.
 /// Surface its own words; a bare status code explains nothing.
-fn apple_error(context: &str, status: StatusCode, body: &str) -> Error {
-    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
-        return Error::RateLimited;
+fn apple_error(context: &'static str, status: StatusCode, body: &str) -> Error {
+    // Only the local step label and status are safe to show. A 503 can also mean
+    // Apple's sign-in requirements changed (as with the frame ID in #631).
+    let throttled = || Error::RateLimited {
+        stage: context,
+        status: status.as_u16(),
+    };
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return throttled();
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Error::SignInUnavailable { stage: context };
     }
     // 450 is Apple's "re-authenticate for this service": a resumed session is not enough.
     if status.as_u16() == 450 {
@@ -281,7 +294,7 @@ fn apple_error(context: &str, status: StatusCode, body: &str) -> Error {
                 return Error::AccountLocked;
             }
             if message.to_ascii_lowercase().contains("too many") {
-                return Error::RateLimited;
+                return throttled();
             }
             if !message.is_empty() {
                 return Error::Protocol(format!(
@@ -334,9 +347,10 @@ fn answered_without_services(data: &Value) -> bool {
 /// icloud_photos_downloader#1010). Read as a wrong password, a lapsed session signing itself
 /// back in threw away the password it keeps, so the account was locked *and* signed out, and
 /// the person was told to check a password that was right.
-fn refused_password(context: &str, status: StatusCode, body: &str) -> Error {
+fn refused_password(context: &'static str, status: StatusCode, body: &str) -> Error {
     match apple_error(context, status, body) {
-        e @ (Error::AccountLocked | Error::RateLimited) => e,
+        e
+        @ (Error::AccountLocked | Error::RateLimited { .. } | Error::SignInUnavailable { .. }) => e,
         _ => Error::BadCredentials,
     }
 }
@@ -1430,8 +1444,11 @@ impl Client {
             Err(e) => {
                 self.session.consecutive_failures =
                     self.session.consecutive_failures.saturating_add(1);
-                // Apple saying "slow down" outranks our own schedule.
-                let wait = if matches!(e, Error::RateLimited) {
+                // Keep the same protective wait for a 503, which can also reflect throttling.
+                let wait = if matches!(
+                    e,
+                    Error::RateLimited { .. } | Error::SignInUnavailable { .. }
+                ) {
                     backoff_seconds(u32::MAX)
                 } else {
                     backoff_seconds(self.session.consecutive_failures)
@@ -2133,9 +2150,12 @@ impl Client {
                 return match Box::pin(self.account_login()).await {
                     Ok(data) => Ok(data),
                     // Not there to ask: said as it is, and asked again later.
-                    Err(e @ (Error::Network(_) | Error::Unavailable(_) | Error::RateLimited)) => {
-                        Err(e)
-                    }
+                    Err(
+                        e @ (Error::Network(_)
+                        | Error::Unavailable(_)
+                        | Error::RateLimited { .. }
+                        | Error::SignInUnavailable { .. }),
+                    ) => Err(e),
                     // A sign-in made at iCloud.com that Apple won't take there: made again.
                     Err(_) => Err(Error::Moved),
                 };
@@ -2934,12 +2954,12 @@ mod tests {
         let throttled = r#"{"serviceErrors":[{"code":"-22222","message":"Too many codes sent."}]}"#;
         assert!(matches!(
             apple_error("x", StatusCode::CONFLICT, throttled),
-            Error::RateLimited
+            Error::RateLimited { .. }
         ));
 
         assert!(matches!(
             apple_error("x", StatusCode::TOO_MANY_REQUESTS, ""),
-            Error::RateLimited
+            Error::RateLimited { .. }
         ));
 
         // An outage at sign-in is said as one, not as Apple's error page.

@@ -326,9 +326,55 @@ async fn throttling_is_named_so_the_fix_is_to_wait() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, quince_auth::Error::RateLimited),
+        matches!(err, quince_auth::Error::RateLimited { .. }),
         "throttling must be distinguishable from a real failure: {err}"
     );
+}
+
+#[tokio::test]
+async fn sign_in_diagnostics_show_only_the_step_status_and_version_with_safe_guidance() {
+    for (status, guidance) in [
+        (429, "too many requests"),
+        (503, "check for a Skykeep update"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/appleauth/auth/signin/init"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("private response"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = client_for(&server, dir.path());
+        let err = client
+            .sign_in("someone@example.invalid", "hunter2")
+            .await
+            .unwrap_err();
+        assert!(!err.ends_session());
+        let message = err.to_string();
+        assert!(message.contains(guidance), "{message}");
+        assert!(message.contains(&format!(
+            "HTTP {status} · starting sign-in · Skykeep {}",
+            env!("CARGO_PKG_VERSION")
+        )));
+        for private in ["private response", "someone@example.invalid", "hunter2"] {
+            assert!(!message.contains(private));
+        }
+        let before = server.received_requests().await.unwrap().len();
+        let mut restarted = client_for(&server, dir.path());
+        let retry = restarted
+            .sign_in("someone@example.invalid", "hunter2")
+            .await
+            .unwrap_err();
+        let quince_auth::Error::CoolingDown { seconds } = retry else {
+            panic!("expected a local cooldown");
+        };
+        assert!((590..=600).contains(&seconds));
+        assert_eq!(
+            retry.to_string(),
+            format!("Try again in {seconds} seconds.")
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
 }
 
 /// A dead stored session must not block a fresh sign-in.
@@ -385,7 +431,7 @@ async fn a_cooldown_survives_a_restart_and_spares_apple() {
             .sign_in("someone@example.invalid", "hunter2")
             .await
             .unwrap_err();
-        assert!(matches!(err, quince_auth::Error::RateLimited));
+        assert!(matches!(err, quince_auth::Error::RateLimited { .. }));
     }
 
     let before = server.received_requests().await.unwrap().len();
@@ -827,7 +873,7 @@ async fn an_outage_while_signing_back_in_is_not_a_sign_out() {
         assert!(
             matches!(
                 err,
-                quince_auth::Error::Unavailable(_) | quince_auth::Error::RateLimited
+                quince_auth::Error::Unavailable(_) | quince_auth::Error::SignInUnavailable { .. }
             ),
             "{init}/{complete}: {err:?}"
         );
@@ -1157,9 +1203,15 @@ async fn asking_for_the_code_again_too_often_says_to_wait() {
         .unwrap();
 
     let err = client.resend_to_devices().await.unwrap_err();
-    assert!(matches!(err, quince_auth::Error::RateLimited), "{err:?}");
+    assert!(
+        matches!(err, quince_auth::Error::RateLimited { .. }),
+        "{err:?}"
+    );
     let err = client.send_sms(1).await.unwrap_err();
-    assert!(matches!(err, quince_auth::Error::RateLimited), "{err:?}");
+    assert!(
+        matches!(err, quince_auth::Error::RateLimited { .. }),
+        "{err:?}"
+    );
 }
 
 /// Apple can refuse a locked account before the password is even tried: a 403 from

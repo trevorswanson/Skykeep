@@ -154,7 +154,8 @@ pub enum Error {
     /// requests (5xx, 429). Like being offline: try again later, never "signed out".
     #[error("Apple’s servers are busy right now. Try again in a few minutes.")]
     Unavailable(u16),
-    #[error("Please wait {seconds} seconds before trying again.")]
+    // The desktop sign-in form reads this sentence to start its countdown.
+    #[error("Try again in {seconds} seconds.")]
     CoolingDown { seconds: u64 },
     #[error("this needs a fresh sign-in — Apple won't accept a resumed session for it")]
     ReauthRequired,

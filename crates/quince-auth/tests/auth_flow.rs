@@ -365,10 +365,14 @@ async fn sign_in_diagnostics_show_only_the_step_status_and_version_with_safe_gui
             .sign_in("someone@example.invalid", "hunter2")
             .await
             .unwrap_err();
-        assert!(matches!(
-            retry,
-            quince_auth::Error::CoolingDown { seconds: 590..=600 }
-        ));
+        let quince_auth::Error::CoolingDown { seconds } = retry else {
+            panic!("expected a local cooldown");
+        };
+        assert!((590..=600).contains(&seconds));
+        assert_eq!(
+            retry.to_string(),
+            format!("Try again in {seconds} seconds.")
+        );
         assert_eq!(server.received_requests().await.unwrap().len(), before);
     }
 }
